@@ -50,11 +50,20 @@ const socket = io('https://ws.skinrave.gg/ws', {
     'User-Agent':
       'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/157.0.0.0 Safari/537.36 OPR/140.0.0.0',
   },
+  // Retry forever with exponential backoff (1s -> 60s)
+  reconnection: true,
+  reconnectionAttempts: Infinity,
+  reconnectionDelay: 1000,
+  reconnectionDelayMax: 60000,
+  randomizationFactor: 0.5,
 });
+
+let manualDelay = 1000;
 
 let latestTotal = null;
 
 socket.on('connect', () => {
+  manualDelay = 1000;
   console.log('WebSocket connected');
   socket.emit('WS_SUBSCRIBE', {
     room: 'RAIN',
@@ -65,6 +74,13 @@ socket.on('connect', () => {
 
 socket.on('disconnect', (reason) => {
   console.log('WebSocket disconnected:', reason);
+  // socket.io does not auto-reconnect when the server closes the connection
+  // (or the client was told to disconnect), so retry manually, forever.
+  if (reason === 'io server disconnect') {
+    console.log(`retrying in ${manualDelay / 1000}s`);
+    setTimeout(() => socket.connect(), manualDelay);
+    manualDelay = Math.min(manualDelay * 2, 60000);
+  }
 });
 
 socket.on('connect_error', (e) => {
@@ -82,4 +98,15 @@ socket.on('DOMAIN_RAIN_OPEN_EVENT', () => {
   notify(`${RAIN_ROLE_MENTION} **RAIN STARTED!**`);
 });
 
-discordClient.login(DISCORD_BOT_TOKEN);
+async function loginDiscord(delay = 1000) {
+  try {
+    await discordClient.login(DISCORD_BOT_TOKEN);
+  } catch (err) {
+    console.error(`Discord login failed: ${err.message}; retrying in ${delay / 1000}s`);
+    setTimeout(() => loginDiscord(Math.min(delay * 2, 60000)), delay);
+  }
+}
+
+loginDiscord();
+
+process.on('unhandledRejection', (e) => console.error('Unhandled rejection:', e));
