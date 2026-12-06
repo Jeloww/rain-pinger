@@ -5,12 +5,21 @@ const { Client, Events, GatewayIntentBits } = require('discord.js');
 const COOKIES = process.env.SESSION_COOKIES;
 const DISCORD_BOT_TOKEN = process.env.DISCORD_BOT_TOKEN;
 const DISCORD_CHANNEL_ID = process.env.DISCORD_CHANNEL_ID;
+const WS_URL = process.env.WS_URL || 'https://ws.skinrave.gg/ws';
 const RAIN_ROLE_MENTION = '<@&1579156459407810640>';
 
 if (!COOKIES || !DISCORD_BOT_TOKEN || !DISCORD_CHANNEL_ID) {
   console.error('Missing required env vars: SESSION_COOKIES, DISCORD_BOT_TOKEN, or DISCORD_CHANNEL_ID');
   process.exit(1);
 }
+
+process.on('uncaughtException', (err) => {
+  console.error('Uncaught Exception:', err);
+});
+
+process.on('unhandledRejection', (reason) => {
+  console.error('Unhandled Rejection:', reason);
+});
 
 // 1. Set up Discord bot client
 const discordClient = new Client({
@@ -40,73 +49,94 @@ async function notify(message) {
   }
 }
 
-// 2. Connect to skinrave.gg WebSocket
-const socket = io('https://ws.skinrave.gg/ws', {
-  path: '/ws/',
-  transports: ['websocket'],
-  extraHeaders: {
-    Cookie: COOKIES,
-    Origin: 'https://skinrave.gg',
-    'User-Agent':
-      'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/157.0.0.0 Safari/537.36 OPR/140.0.0.0',
-  },
-  // Retry forever with exponential backoff (1s -> 60s)
-  reconnection: true,
-  reconnectionAttempts: Infinity,
-  reconnectionDelay: 1000,
-  reconnectionDelayMax: 60000,
-  randomizationFactor: 0.5,
-});
+// 2. Connect to skinrave.gg WebSocket with infinite exponential backoff
+const BASE_DELAY_MS = 1000;
+const MAX_DELAY_MS = 60000;
 
-let manualDelay = 1000;
-
+let delay = BASE_DELAY_MS;
 let latestTotal = null;
+let socket = null;
+let reconnectTimer = null;
+let isShuttingDown = false;
 
-socket.on('connect', () => {
-  manualDelay = 1000;
-  console.log('WebSocket connected');
-  socket.emit('WS_SUBSCRIBE', {
-    room: 'RAIN',
-    modifiers: [],
-    currencyType: 'TOKEN',
-  });
-});
+function scheduleReconnect(reasonLabel) {
+  if (isShuttingDown || reconnectTimer) return;
 
-socket.on('disconnect', (reason) => {
-  console.log('WebSocket disconnected:', reason);
-  // socket.io does not auto-reconnect when the server closes the connection
-  // (or the client was told to disconnect), so retry manually, forever.
-  if (reason === 'io server disconnect') {
-    console.log(`retrying in ${manualDelay / 1000}s`);
-    setTimeout(() => socket.connect(), manualDelay);
-    manualDelay = Math.min(manualDelay * 2, 60000);
-  }
-});
+  const waitSeconds = delay / 1000;
+  console.log(`${reasonLabel}, retrying in ${waitSeconds}s`);
 
-socket.on('connect_error', (e) => {
-  console.log('WebSocket error:', e.message);
-});
+  reconnectTimer = setTimeout(() => {
+    reconnectTimer = null;
+    connect();
+  }, delay);
 
-socket.on('DOMAIN_RAIN_UPDATE_EVENT', (data) => {
-  if (typeof data?.totalAmount === 'number') {
-    latestTotal = data.totalAmount;
-  }
-});
-
-socket.on('DOMAIN_RAIN_OPEN_EVENT', () => {
-  latestTotal = null;
-  notify(`${RAIN_ROLE_MENTION} **RAIN STARTED!**`);
-});
-
-async function loginDiscord(delay = 1000) {
-  try {
-    await discordClient.login(DISCORD_BOT_TOKEN);
-  } catch (err) {
-    console.error(`Discord login failed: ${err.message}; retrying in ${delay / 1000}s`);
-    setTimeout(() => loginDiscord(Math.min(delay * 2, 60000)), delay);
-  }
+  delay = Math.min(delay * 2, MAX_DELAY_MS);
 }
 
-loginDiscord();
+function connect() {
+  if (isShuttingDown) return;
 
-process.on('unhandledRejection', (e) => console.error('Unhandled rejection:', e));
+  if (reconnectTimer) {
+    clearTimeout(reconnectTimer);
+    reconnectTimer = null;
+  }
+
+  if (socket) {
+    socket.removeAllListeners();
+    socket.disconnect();
+  }
+
+  socket = io(WS_URL, {
+    path: '/ws/',
+    transports: ['websocket'],
+    reconnection: false, // Handled manually below for explicit exponential backoff logging
+    extraHeaders: {
+      Cookie: COOKIES,
+      Origin: 'https://skinrave.gg',
+      'User-Agent':
+        'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/157.0.0.0 Safari/537.36 OPR/140.0.0.0',
+    },
+  });
+
+  socket.on('connect', () => {
+    delay = BASE_DELAY_MS;
+    console.log('WebSocket connected');
+    socket.emit('WS_SUBSCRIBE', {
+      room: 'RAIN',
+      modifiers: [],
+      currencyType: 'TOKEN',
+    });
+  });
+
+  socket.on('disconnect', (reason) => {
+    console.log('WebSocket disconnected:', reason);
+    scheduleReconnect('closed');
+  });
+
+  socket.on('connect_error', (e) => {
+    console.error('error:', e.message);
+    scheduleReconnect('connect_error');
+  });
+
+  socket.on('DOMAIN_RAIN_UPDATE_EVENT', (data) => {
+    if (typeof data?.totalAmount === 'number') {
+      latestTotal = data.totalAmount;
+    }
+  });
+
+  socket.on('DOMAIN_RAIN_OPEN_EVENT', () => {
+    latestTotal = null;
+    notify(`${RAIN_ROLE_MENTION} **RAIN STARTED!**`);
+  });
+}
+
+process.on('SIGINT', () => {
+  isShuttingDown = true;
+  if (reconnectTimer) clearTimeout(reconnectTimer);
+  if (socket) socket.disconnect();
+  discordClient.destroy();
+  process.exit(0);
+});
+
+connect();
+discordClient.login(DISCORD_BOT_TOKEN);
