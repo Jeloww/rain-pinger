@@ -13,54 +13,88 @@ if (!COOKIES || !DISCORD_BOT_TOKEN || !DISCORD_CHANNEL_ID) {
   process.exit(1);
 }
 
+// Let truly fatal errors crash so a supervisor (pm2 / Docker / systemd) restarts us
 process.on('uncaughtException', (err) => {
   console.error('Uncaught Exception:', err);
+  process.exit(1);
 });
 
 process.on('unhandledRejection', (reason) => {
   console.error('Unhandled Rejection:', reason);
 });
 
-// 1. Set up Discord bot client
+// ---------------------------------------------------------------------------
+// 1. Discord bot client
+// ---------------------------------------------------------------------------
 const discordClient = new Client({
   intents: [GatewayIntentBits.Guilds],
 });
 
 let alertChannel = null;
 
-discordClient.once(Events.ClientReady, async (readyClient) => {
-  console.log(`Discord bot logged in as ${readyClient.user.tag}`);
+discordClient.on(Events.Error, (err) => {
+  console.error('Discord client error:', err);
+});
+
+async function getChannel() {
+  if (alertChannel) return alertChannel;
   try {
     alertChannel = await discordClient.channels.fetch(DISCORD_CHANNEL_ID);
     console.log(`Routing rain pings to #${alertChannel.name}`);
   } catch (err) {
-    console.error('Failed to fetch Discord channel:', err.message);
+    console.error('Channel fetch failed:', err.message);
   }
+  return alertChannel;
+}
+
+discordClient.once(Events.ClientReady, async (readyClient) => {
+  console.log(`Discord bot logged in as ${readyClient.user.tag}`);
+  await getChannel();
 });
 
 async function notify(message) {
   console.log(message);
-  if (!alertChannel) return;
+  const channel = await getChannel();
+  if (!channel) return;
 
   try {
-    await alertChannel.send(message);
+    await channel.send(message);
   } catch (err) {
     console.error('Failed to send Discord message:', err.message);
   }
 }
 
-// 2. Connect to skinrave.gg WebSocket with infinite exponential backoff
+// ---------------------------------------------------------------------------
+// 2. skinrave.gg WebSocket with infinite exponential backoff
+// ---------------------------------------------------------------------------
 const BASE_DELAY_MS = 1000;
 const MAX_DELAY_MS = 60000;
+const STABLE_AFTER_MS = 30000; // connection must stay up this long to reset backoff
+const WATCHDOG_INTERVAL_MS = 30000;
+const RAIN_PING_COOLDOWN_MS = 60000;
+const ERROR_ALERT_THRESHOLD = 10; // consecutive failures before alerting on Discord
 
 let delay = BASE_DELAY_MS;
 let latestTotal = null;
 let socket = null;
 let reconnectTimer = null;
+let stableTimer = null;
 let isShuttingDown = false;
+let lastRainPing = 0;
+let consecutiveFailures = 0;
+let failureAlertSent = false;
 
 function scheduleReconnect(reasonLabel) {
   if (isShuttingDown || reconnectTimer) return;
+
+  consecutiveFailures++;
+  if (consecutiveFailures >= ERROR_ALERT_THRESHOLD && !failureAlertSent) {
+    failureAlertSent = true;
+    notify(
+      `⚠️ Rain bot has failed to connect ${consecutiveFailures} times in a row. ` +
+        `Session cookies may have expired.`
+    );
+  }
 
   const waitSeconds = delay / 1000;
   console.log(`${reasonLabel}, retrying in ${waitSeconds}s`);
@@ -81,6 +115,8 @@ function connect() {
     reconnectTimer = null;
   }
 
+  clearTimeout(stableTimer);
+
   if (socket) {
     socket.removeAllListeners();
     socket.disconnect();
@@ -89,7 +125,7 @@ function connect() {
   socket = io(WS_URL, {
     path: '/ws/',
     transports: ['websocket'],
-    reconnection: false, // Handled manually below for explicit exponential backoff logging
+    reconnection: false, // handled manually for explicit exponential backoff
     extraHeaders: {
       Cookie: COOKIES,
       Origin: 'https://skinrave.gg',
@@ -99,21 +135,31 @@ function connect() {
   });
 
   socket.on('connect', () => {
-    delay = BASE_DELAY_MS;
     console.log('WebSocket connected');
+    consecutiveFailures = 0;
+    failureAlertSent = false;
+
     socket.emit('WS_SUBSCRIBE', {
       room: 'RAIN',
       modifiers: [],
       currencyType: 'TOKEN',
     });
+
+    // Only reset backoff if the connection actually stays up
+    clearTimeout(stableTimer);
+    stableTimer = setTimeout(() => {
+      delay = BASE_DELAY_MS;
+    }, STABLE_AFTER_MS);
   });
 
   socket.on('disconnect', (reason) => {
+    clearTimeout(stableTimer);
     console.log('WebSocket disconnected:', reason);
     scheduleReconnect('closed');
   });
 
   socket.on('connect_error', (e) => {
+    clearTimeout(stableTimer);
     console.error('error:', e.message);
     scheduleReconnect('connect_error');
   });
@@ -126,17 +172,47 @@ function connect() {
 
   socket.on('DOMAIN_RAIN_OPEN_EVENT', () => {
     latestTotal = null;
+
+    // Dedupe in case the server re-emits the open event
+    if (Date.now() - lastRainPing < RAIN_PING_COOLDOWN_MS) return;
+    lastRainPing = Date.now();
+
     notify(`${RAIN_ROLE_MENTION} **RAIN STARTED!**`);
   });
 }
 
-process.on('SIGINT', () => {
+// Watchdog: revive the socket if it's down with no retry pending
+const watchdog = setInterval(() => {
+  if (isShuttingDown) return;
+  if ((!socket || !socket.connected) && !reconnectTimer) {
+    console.warn('Watchdog: socket down with no retry scheduled, reconnecting');
+    connect();
+  }
+}, WATCHDOG_INTERVAL_MS);
+
+// ---------------------------------------------------------------------------
+// 3. Graceful shutdown (SIGINT for local, SIGTERM for Docker/systemd/hosts)
+// ---------------------------------------------------------------------------
+function shutdown() {
+  if (isShuttingDown) return;
   isShuttingDown = true;
-  if (reconnectTimer) clearTimeout(reconnectTimer);
+
+  clearInterval(watchdog);
+  clearTimeout(reconnectTimer);
+  clearTimeout(stableTimer);
   if (socket) socket.disconnect();
   discordClient.destroy();
   process.exit(0);
-});
+}
 
+process.on('SIGINT', shutdown);
+process.on('SIGTERM', shutdown);
+
+// ---------------------------------------------------------------------------
+// 4. Start
+// ---------------------------------------------------------------------------
 connect();
-discordClient.login(DISCORD_BOT_TOKEN);
+discordClient.login(DISCORD_BOT_TOKEN).catch((err) => {
+  console.error('Discord login failed:', err.message);
+  process.exit(1); // supervisor will restart and retry
+});
